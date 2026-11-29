@@ -244,6 +244,24 @@ pub fn tier_model(c: &Connection, provider: &str, tier: usize) -> String {
         })
 }
 
+/// The model for a tier, skipping models this account has proven cannot run (an agent's catalog cache
+/// may list models the plan cannot access). Falls through neighbouring tiers before giving up; when
+/// everything is crossed out, the original choice stays and the run reports it.
+pub fn tier_model_skipping(c: &Connection, provider: &str, tier: usize, bad: &[String]) -> String {
+    let t = tier.min(2);
+    if bad.is_empty() {
+        return tier_model(c, provider, t);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for cand in [t, t.saturating_sub(1), (t + 1).min(2), 0, 1, 2] {
+        let m = tier_model(c, provider, cand);
+        if !m.is_empty() && seen.insert(m.clone()) && !bad.iter().any(|b| b == &m) {
+            return m;
+        }
+    }
+    tier_model(c, provider, t)
+}
+
 /// The agent that will do the work: the user's choice when it is usable, otherwise the first
 /// installed one. `none` means nothing can run yet (the app then shows the setup screen).
 pub fn chosen(c: &Connection) -> String {
@@ -270,7 +288,17 @@ pub fn label(id: &str) -> String {
 
 fn claude_logged_in() -> bool {
     let Some(h) = dirs::home_dir() else { return false };
-    h.join(".claude").join(".credentials.json").is_file() || h.join(".claude").join("usage-cache.json").is_file()
+    let file_login = h.join(".claude").join(".credentials.json").is_file() || h.join(".claude").join("usage-cache.json").is_file();
+    // macOS keeps Claude Code's sign-in in the Keychain, not in .credentials.json (metadata lookup prompts nothing)
+    let keychain_login = cfg!(target_os = "macos")
+        && std::process::Command::new("security")
+            .args(["find-generic-password", "-s", "Claude Code-credentials"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    file_login || keychain_login
 }
 
 /// How quota is measured for `provider`: setting `meter` = auto | real | budget.

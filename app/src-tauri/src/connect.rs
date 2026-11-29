@@ -7,6 +7,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+#[derive(Clone)]
 pub struct Diagnosis {
     /// auth | cert | credit | model | install | network
     pub kind: &'static str,

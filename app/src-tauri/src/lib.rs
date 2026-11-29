@@ -255,6 +255,7 @@ pub fn show_capture(app: &AppHandle) {
 }
 
 /// Start with Windows via HKCU\…\Run (hidden to tray with --minimized).
+#[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -265,7 +266,6 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     } else {
         c.args(["delete", KEY, "/v", "Idea Autopilot", "/f"]);
     }
-    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000);
@@ -276,6 +276,13 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
+}
+
+/// Non-Windows: no login-item wiring yet — save the setting but skip the OS part,
+/// so first-run onboarding (which always writes `autostart`) can finish on macOS/Linux.
+#[cfg(not(windows))]
+pub fn set_autostart(_on: bool) -> Result<(), String> {
+    Ok(())
 }
 
 /// Keeps Windows from sleeping while the bot has work (ES_CONTINUOUS is per-thread,

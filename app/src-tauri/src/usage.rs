@@ -74,10 +74,38 @@ fn read_cache(dir: &std::path::Path) -> Result<Snapshot> {
 }
 
 fn access_token(dir: &std::path::Path) -> Result<String> {
-    let raw = std::fs::read_to_string(dir.join(".credentials.json"))?;
+    let raw = match std::fs::read_to_string(dir.join(".credentials.json")) {
+        Ok(raw) => raw,
+        Err(e) => {
+            // macOS keeps Claude Code's OAuth sign-in in the Keychain, not in .credentials.json; ask the
+            // OS for it (machine login only — an isolated home must not inherit it, and the very first
+            // read makes macOS show its one-time "allow access" dialog for this app)
+            if dir != &claude_dir() || !cfg!(target_os = "macos") {
+                return Err(e.into());
+            }
+            let out = std::process::Command::new("security")
+                .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .context("run security")?;
+            if !out.status.success() {
+                return Err(anyhow!("no keychain item"));
+            }
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+    };
     let v: Value = serde_json::from_str(&raw)?;
     let o = v.get("claudeAiOauth").unwrap_or(&v);
-    let exp = o.get("expiresAt").and_then(Value::as_i64).unwrap_or(0);
+    let exp = o
+        .get("expiresAt")
+        .and_then(|x| {
+            x.as_i64().or_else(|| {
+                // the Keychain variant may store the expiry as an RFC3339 string
+                x.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp_millis())
+            })
+        })
+        .unwrap_or(0);
     if exp > 0 && exp / 1000 < crate::db::now() + 60 {
         return Err(anyhow!("access token expired"));
     }

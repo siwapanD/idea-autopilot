@@ -150,6 +150,48 @@ pub fn find(c: &Connection, id: &str) -> Option<Account> {
     list(c).into_iter().find(|a| a.id == id)
 }
 
+/// Models this account has proven unable to run: a catalog cache (e.g. Codex's own models_cache.json)
+/// may list models the plan cannot access, and retrying the same name only burns the idea's strikes.
+/// Kept per account in the `bad_models` setting; cleared when a run with the model succeeds.
+fn bad_map(c: &Connection) -> std::collections::BTreeMap<String, Vec<String>> {
+    db::get_setting(c, "bad_models").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn bad_models(c: &Connection, account: &str) -> Vec<String> {
+    bad_map(c).get(account).cloned().unwrap_or_default()
+}
+
+pub fn mark_bad_model(c: &Connection, account: &str, model: &str) {
+    if account.is_empty() || model.is_empty() {
+        return;
+    }
+    let mut m = bad_map(c);
+    let list = m.entry(account.to_string()).or_default();
+    if !list.iter().any(|x| x == model) {
+        list.push(model.to_string());
+        list.truncate(12);
+        if let Ok(s) = serde_json::to_string(&m) {
+            db::set_setting(c, "bad_models", &s);
+        }
+    }
+}
+
+pub fn clear_bad_model(c: &Connection, account: &str, model: &str) {
+    if account.is_empty() || model.is_empty() {
+        return;
+    }
+    let mut m = bad_map(c);
+    if let Some(list) = m.get_mut(account) {
+        list.retain(|x| x != model);
+        if list.is_empty() {
+            m.remove(account);
+        }
+        if let Ok(s) = serde_json::to_string(&m) {
+            db::set_setting(c, "bad_models", &s);
+        }
+    }
+}
+
 /// Accounts the bot may use right now: switched on, and the AI installed.
 pub fn usable(c: &Connection) -> Vec<Account> {
     list(c).into_iter().filter(|a| a.enabled && crate::providers::installed(&a.kind)).collect()

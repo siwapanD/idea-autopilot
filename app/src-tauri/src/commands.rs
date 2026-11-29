@@ -1396,7 +1396,21 @@ fn login_state(a: &crate::accounts::Account) -> Option<bool> {
     let home = dirs::home_dir().unwrap_or_default();
     let dir = |own: &str, default: std::path::PathBuf| if a.home.is_empty() { default } else { std::path::Path::new(&a.home).join(own) };
     match a.kind.as_str() {
-        "claude" => Some(if a.home.is_empty() { crate::usage::claude_dir() } else { std::path::PathBuf::from(&a.home) }.join(".credentials.json").is_file()),
+        // macOS keeps Claude Code's sign-in in the Keychain, not in .credentials.json (which exists on Windows/Linux);
+        // only consult the machine keychain for a non-isolated account — an isolated home must not inherit this login
+        "claude" => {
+            let file_ok = if a.home.is_empty() { crate::usage::claude_dir() } else { std::path::PathBuf::from(&a.home) }.join(".credentials.json").is_file();
+            let keychain_ok = a.home.is_empty()
+                && cfg!(target_os = "macos")
+                && std::process::Command::new("security")
+                    .args(["find-generic-password", "-s", "Claude Code-credentials"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+            Some(file_ok || keychain_ok)
+        }
         "codex" => Some(if a.home.is_empty() { home.join(".codex") } else { std::path::PathBuf::from(&a.home) }.join("auth.json").is_file()),
         "gemini" => Some(dir(".gemini", home.join(".gemini")).join("oauth_creds.json").is_file()),
         // OpenCode 2.x keeps sign-ins in opencode.db (1.x: auth.json)
@@ -1768,7 +1782,12 @@ pub fn model_check_now(st: State<AppState>, account: String, models: Option<Vec<
 pub async fn account_test(app: AppHandle, id: String) -> R<Value> {
     let st = app.state::<AppState>();
     let a = crate::accounts::find(&st.db.lock(), &id).ok_or("ไม่พบบัญชี")?;
-    let model = if a.is_auto_model() { crate::providers::tier_model(&st.db.lock(), &a.kind, 0) } else { a.model.clone() };
+    let model = if a.is_auto_model() {
+        let bad = crate::accounts::bad_models(&st.db.lock(), &a.id);
+        crate::providers::tier_model_skipping(&st.db.lock(), &a.kind, 0, &bad)
+    } else {
+        a.model.clone()
+    };
     // read the account's own list first so the test runs a model this account really has
     if crate::omniroute::is(&a) {
         // the gateway must answer first (started here when it is down) — say so plainly instead of a vague agent error

@@ -732,7 +732,8 @@ fn launch(app: AppHandle, idea: Idea, stage: String, forced: bool, power: bool) 
         let c = st.db.lock();
         // a tier name goes through the agent's tier map; anything else is an exact model the user typed
         let m = match crate::router::tier_of(&choice.model) {
-            Some(t) => crate::providers::tier_model(&c, &provider, t),
+            // a model this account has proven cannot run is skipped: a catalog cache may list models the plan cannot access
+            Some(t) => crate::providers::tier_model_skipping(&c, &provider, t, &crate::accounts::bad_models(&c, account.as_ref().map(|a| a.id.as_str()).unwrap_or(""))),
             None => choice.model.clone(),
         };
         (m, db::get_setting(&c, "custom_cmd").unwrap_or_default())
@@ -1148,7 +1149,8 @@ fn finish(app: &AppHandle, idea_id: i64, run_id: i64, stage: &str, out: &runner:
             let acct = if account.is_empty() { None } else { crate::accounts::find(&st.db.lock(), &account) };
             if let Some(a) = acct {
                 let text = out.error.clone().unwrap_or_default();
-                if let Some(d) = crate::connect::diagnose(&text, a.uses_key()).filter(|d| d.kind != "model") {
+                let d = crate::connect::diagnose(&text, a.uses_key());
+                if let Some(d) = d.clone().filter(|d| d.kind != "model") {
                     let now = db::now();
                     crate::connect::park(&st.db.lock(), &a.id, &d, now + crate::connect::hold_secs(d.kind));
                     let others = crate::accounts::usable(&st.db.lock()).iter().any(|x| x.id != a.id);
@@ -1158,6 +1160,20 @@ fn finish(app: &AppHandle, idea_id: i64, run_id: i64, stage: &str, out: &runner:
                     notify_idea(app, idea_id, &format!("🔌 {} เชื่อมต่อไม่ได้", a.title()), &msg);
                     st.wake.notify_one();
                     return Ok(());
+                }
+                // a model the agent's catalog cache lists but this account cannot use (e.g. a newer model than the
+                // plan): remember it so the next pick skips it, and retry right away instead of burning the idea's strikes
+                if let Some(d) = d.filter(|d| d.kind == "model") {
+                    let model: String = st.db.lock().query_row("SELECT COALESCE(NULLIF(model_id,''), model_used) FROM runs WHERE id=?1", [run_id], |r| r.get(0)).unwrap_or_default();
+                    if !model.is_empty() {
+                        crate::accounts::mark_bad_model(&st.db.lock(), &a.id, &model);
+                        let msg = format!("{} ใช้โมเดล {} ไม่ได้ ({}) — รอบหน้าเลือกโมเดลอื่นให้เอง", a.title(), model, d.cause);
+                        st.push_log(format!("🚫 {msg}"));
+                        db::log_event(&st.db.lock(), "error", Some(idea_id), &msg);
+                        notify_idea(app, idea_id, &format!("🚫 {} เปลี่ยนโมเดลให้อัตโนมัติ", a.title()), &msg);
+                        st.wake.notify_one();
+                        return Ok(());
+                    }
                 }
             }
             idea.fail_count += 1;
@@ -1177,6 +1193,17 @@ fn finish(app: &AppHandle, idea_id: i64, run_id: i64, stage: &str, out: &runner:
         workspace::log_issue(&dir, run_id, stage, "recovered", &format!("{}", idea.fail_count), true);
     }
     idea.fail_count = 0;
+    // a run that went through proves the model works on this account: forget it was once rejected
+    {
+        let c = st.db.lock();
+        if let Ok((acct, mdl)) = c.query_row(
+            "SELECT COALESCE(account,''), COALESCE(NULLIF(model_id,''), model_used) FROM runs WHERE id=?1",
+            [run_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            crate::accounts::clear_bad_model(&c, &acct, &mdl);
+        }
+    }
     let timed_out = out.status == "timeout";
     let s = status.unwrap_or_default();
     if let Some(sum) = s.summary.as_ref().filter(|x| !x.trim().is_empty()) {
