@@ -222,9 +222,20 @@ pub fn looks_like_limit(text: &str) -> bool {
     LIMIT_WORDS.iter().any(|w| l.contains(w))
 }
 
-const LIMIT_WORDS: [&str; 11] = [
-    "usage limit", "rate limit", "limit reached", "hit your limit", "quota", "resource_exhausted", "429", "too many requests", "insufficient_quota", "out of credits", "refill",
+const LIMIT_WORDS: [&str; 12] = [
+    "usage limit", "rate limit", "limit reached", "hit your limit", "quota", "resource_exhausted", "429", "too many requests", "insufficient_quota", "out of credits", "refill", "usage credits",
 ];
+
+/// A streaming agent's own words can mention quotas in passing (the model talking about them), so only
+/// the unambiguous phrases — plus the boilerplate a CLI itself prints on drying up ("hit your 5-hour
+/// limit · resets … · out of usage credits" from Codex, which "hit your limit" alone never matched).
+const STREAM_LIMIT_WORDS: [&str; 7] = [
+    "usage limit", "rate limit", "limit reached", "hit your limit", "-hour limit", "weekly limit", "usage credits",
+];
+
+fn limit_words(stream: bool) -> &'static [&'static str] {
+    if stream { &STREAM_LIMIT_WORDS } else { &LIMIT_WORDS }
+}
 
 pub async fn run(
     spec: RunSpec<'_>,
@@ -535,8 +546,7 @@ pub async fn run(
     let lower = format!("{result_text} {tail_text}").to_lowercase();
     if out.status == "error" {
         // Claude reports limits in plain words; for other agents also match their error codes
-        let words = if stream { &LIMIT_WORDS[..4] } else { &LIMIT_WORDS[..] };
-        if words.iter().any(|w| lower.contains(w)) {
+        if limit_words(stream).iter().any(|w| lower.contains(w)) {
             out.status = "rate_limited".into();
         }
         let msg = if !result_text.is_empty() { result_text.clone() } else { tail_text.clone() };
@@ -647,6 +657,13 @@ mod tests {
         assert_eq!(out.status, "error");
         let (out, _) = run_custom("limit", "echo 429 Too Many Requests 1>&2 & exit 1").await;
         assert_eq!(out.status, "rate_limited", "{:?}", out.error);
+    }
+
+    #[test]
+    fn codex_limit_boilerplate_is_matched_even_in_stream_mode() {
+        let msg = "You've hit your 5-hour limit · resets 8:50pm (Asia/Bangkok) · out of usage credits".to_lowercase();
+        assert!(limit_words(true).iter().any(|w| msg.contains(w)), "stream mode missed {msg}");
+        assert!(limit_words(false).iter().any(|w| msg.contains(w)));
     }
 
     /// Needs a logged-in Claude Code and spends a few tokens: `cargo test claude_real -- --ignored`
