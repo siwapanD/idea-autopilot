@@ -1723,6 +1723,10 @@ pub async fn account_models(app: AppHandle, id: String) -> R<Value> {
         }
     }
     let efforts: Vec<&str> = if claude { crate::catalog::CLAUDE_EFFORTS.to_vec() } else if crate::providers::def(&a.kind).is_some_and(|d| d.effort) { ladder.to_vec() } else { vec![] };
+    // newest first — except Claude (the same order as Claude Code's own picker, ISSUE-097) and Codex (Codex's own order)
+    if !claude && a.kind != "codex" {
+        models.sort_by_cached_key(|m| crate::catalog::newest_first_key(m["id"].as_str().unwrap_or("")));
+    }
     // only models that passed the bot-work check are offered; the others are listed apart, with why (model_check.rs)
     let checks = crate::model_check::all(&st.db.lock());
     let now = db::now();

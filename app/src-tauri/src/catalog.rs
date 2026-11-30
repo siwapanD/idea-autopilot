@@ -174,9 +174,56 @@ pub fn is_free_model(id: &str) -> bool {
     l.ends_with(":free") || l.ends_with("-free") || l.contains("/free/")
 }
 
+/// Sort key for a provider's model list, newest first: routing aliases (`auto…`) on top, then each provider prefix
+/// together (`cx/…`, `kr/…`; versions of different providers mean nothing to each other), and inside it the highest
+/// version first. Sizes (70b, a22b, 128k) are not versions; a date-like part (2024, 0905, 2603) only breaks ties.
+pub fn newest_first_key(id: &str) -> (bool, String, std::cmp::Reverse<(Vec<i64>, Vec<i64>)>, String) {
+    let l = id.to_lowercase();
+    let (prefix, name) = match l.rfind('/') {
+        Some(i) => (l[..i].to_string(), &l[i + 1..]),
+        None => (String::new(), l.as_str()),
+    };
+    let size = |t: &str| {
+        let t = t.strip_prefix('a').filter(|r| r.ends_with('b')).unwrap_or(t);
+        t.len() > 1 && t.ends_with(['b', 'k', 'm']) && t[..t.len() - 1].chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    let (mut version, mut date, mut in_date) = (vec![], vec![], false);
+    for t in name.split(['-', '_', ':', '@', ' ']).filter(|t| !t.is_empty()) {
+        if size(t) {
+            continue;
+        }
+        let digits_only = t.chars().all(|c| c.is_ascii_digit());
+        in_date |= digits_only && t.len() >= 4;
+        let nums = t.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<i64>().ok());
+        if in_date && digits_only {
+            date.extend(nums);
+        } else {
+            version.extend(nums);
+        }
+    }
+    (!l.starts_with("auto"), prefix, std::cmp::Reverse((version, date)), l)
+}
+
 #[cfg(test)]
 mod free_tests {
     use super::*;
+
+    #[test]
+    fn newest_models_come_first_within_each_provider() {
+        let mut l = vec![
+            "kr/claude-sonnet-4.5", "cx/gpt-6-luna", "cx/gpt-6.2-astra", "auto/coding", "kr/claude-opus-4-6",
+            "cx/gpt-6.1-terra", "cx/gpt-6.2-sol", "kr/claude-3-5-sonnet-20241022",
+        ];
+        l.sort_by_cached_key(|m| newest_first_key(m));
+        assert_eq!(l, ["auto/coding", "cx/gpt-6.2-astra", "cx/gpt-6.2-sol", "cx/gpt-6.1-terra", "cx/gpt-6-luna", "kr/claude-opus-4-6", "kr/claude-sonnet-4.5", "kr/claude-3-5-sonnet-20241022"]);
+        // a size is not a version, and a dated snapshot does not outrank a newer version
+        let mut q = vec!["qwen3-coder-480b-a35b", "qwen3.5-plus", "qwen3.7-max"];
+        q.sort_by_cached_key(|m| newest_first_key(m));
+        assert_eq!(q, ["qwen3.7-max", "qwen3.5-plus", "qwen3-coder-480b-a35b"]);
+        let mut d = vec!["deepseek-v4-pro-0813", "deepseek-v4.1-flash", "deepseek-v4-pro-0901"];
+        d.sort_by_cached_key(|m| newest_first_key(m));
+        assert_eq!(d, ["deepseek-v4.1-flash", "deepseek-v4-pro-0901", "deepseek-v4-pro-0813"]);
+    }
 
     #[test]
     fn free_models_are_recognised_by_name() {
