@@ -231,6 +231,19 @@
   // percent of an hour budget back to hours ("1.2 ชม.")
   const hrs = (p, budget) => `${(Math.round(((p ?? 0) / 100) * budget * 10) / 10).toFixed(1)} ชม.`;
   const manual = (a) => a.model && a.model !== "auto";
+  // a gateway with many models (9router, a custom address, …): the owner's model per tier is what auto mode runs
+  const TIERS = [["fast", "เร็ว/ถูก", "งานจัดคิว"], ["standard", "กลาง", "ค้นเว็บ เขียนโค้ด"], ["strong", "แรง", "ตัดสิน วางแผน"]];
+  const tierSet = (a) => (a.tiers ?? []).length === 3 && a.tiers.every((m) => m && m.trim());
+  async function setTier(a, i, v) {
+    const t = [...(a.tiers ?? ["", "", ""])];
+    t[i] = v.trim();
+    try {
+      await api.accountSetTiers(a.id, { fast: t[0], standard: t[1], strong: t[2] });
+      await load();
+    } catch (e) {
+      toast(String(e), "err");
+    }
+  }
   // the effort levels the chosen model accepts, when the account's own list says
   const effortsFor = (a) => {
     const m = models[a.id]?.models?.find((x) => x.id === a.model);
@@ -456,15 +469,24 @@
         <div class="panel small">
           <div class="row wrap">
             <label>โหมด
-              <select value={manual(a) ? "manual" : "auto"} onchange={(e) => upd(a, { model: e.currentTarget.value === "auto" ? "auto" : (a.model !== "auto" ? a.model : (models[a.id]?.models?.[0]?.id ?? "strong")) })} disabled={a.needs_model}>
+              <select value={manual(a) ? "manual" : "auto"} onchange={(e) => upd(a, { model: e.currentTarget.value === "auto" ? "auto" : (a.model !== "auto" ? a.model : (a.tiers?.[1] || models[a.id]?.models?.[0]?.id || "strong")) })} disabled={a.needs_model && !tierSet(a)}>
                 <option value="auto">auto (โปรแกรมเลือกให้)</option><option value="manual">manual</option>
               </select></label>
-            {#if a.needs_model}<span class="faint">ผู้ให้บริการนี้ต้องระบุชื่อโมเดลเอง</span>{/if}
+            {#if a.needs_model && !tierSet(a)}<span class="faint">เลือกโมเดลครบ 3 ระดับด้านล่าง แล้วจะเปิดโหมด auto ได้</span>{/if}
             <button class="small" disabled={loadingModels[a.id]} onclick={() => loadModels(a)}>{loadingModels[a.id] ? "กำลังอ่าน…" : "อ่านรายชื่อโมเดลใหม่"}</button>
           </div>
-          {#if manual(a) || a.needs_model}
+          {#if a.needs_model}
+            <div class="faint">โหมด auto: บอทเลือกระดับตามงานแต่ละขั้น แล้วใช้โมเดลที่ตั้งไว้ของระดับนั้น</div>
+            {#each TIERS as [key, name, use], i (key)}
+              <div class="row wrap">
+                <span style="min-width:120px">{name} <span class="faint">({use})</span></span>
+                <ModelPicker value={a.tiers?.[i] ?? ""} models={models[a.id]?.models ?? []} hidden={models[a.id]?.hidden ?? []} width={340} placeholder="ค้นหา หรือพิมพ์ชื่อโมเดล" onchange={(v) => setTier(a, i, v)} />
+              </div>
+            {/each}
+          {/if}
+          {#if manual(a)}
             <div class="row wrap">
-              <span>โมเดล</span>
+              <span>โมเดล{a.needs_model ? " (manual — ใช้ตัวเดียวทุกขั้น)" : ""}</span>
               <ModelPicker value={a.model === "auto" ? "" : a.model} models={models[a.id]?.models ?? []} hidden={models[a.id]?.hidden ?? []} width={340} placeholder="ค้นหา หรือพิมพ์ชื่อโมเดล เช่น fast / strong หรือชื่อจริง" onchange={(v) => upd(a, { model: v || "auto" })} />
             </div>
           {/if}

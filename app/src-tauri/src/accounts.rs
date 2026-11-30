@@ -192,6 +192,41 @@ pub fn clear_bad_model(c: &Connection, account: &str, model: &str) {
     }
 }
 
+/// The owner's own model for each tier (fast / standard / strong) of one account — how an account on a gateway that
+/// offers many models (9router, a custom Anthropic-style address) runs in auto mode: the router picks the tier per
+/// stage, this says which of the gateway's models that tier is. Kept in the `account_tiers` setting, by account id;
+/// "" = not set.
+fn tiers_map(c: &Connection) -> std::collections::BTreeMap<String, [String; 3]> {
+    db::get_setting(c, "account_tiers").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn tiers(c: &Connection, account: &str) -> [String; 3] {
+    tiers_map(c).get(account).cloned().unwrap_or_default()
+}
+
+/// The model this account's owner set for `tier`, if any.
+pub fn tier_of(c: &Connection, account: &str, tier: usize) -> Option<String> {
+    let t = tiers(c, account);
+    let m = t[tier.min(2)].trim();
+    (!m.is_empty()).then(|| m.to_string())
+}
+
+/// Does this account have a model for every tier (so auto mode can run on it)?
+pub fn has_tiers(c: &Connection, account: &str) -> bool {
+    tiers(c, account).iter().all(|m| !m.trim().is_empty())
+}
+
+pub fn set_tiers(c: &Connection, account: &str, t: [String; 3]) -> Result<(), String> {
+    let mut m = tiers_map(c);
+    let t = t.map(|x| x.trim().chars().take(120).collect::<String>());
+    if t.iter().all(|x| x.is_empty()) {
+        m.remove(account);
+    } else {
+        m.insert(account.to_string(), t);
+    }
+    db::set_setting(c, "account_tiers", &serde_json::to_string(&m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
 /// Accounts the bot may use right now: switched on, and the AI installed.
 pub fn usable(c: &Connection) -> Vec<Account> {
     list(c).into_iter().filter(|a| a.enabled && crate::providers::installed(&a.kind)).collect()

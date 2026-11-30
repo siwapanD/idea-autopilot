@@ -102,7 +102,10 @@ async fn one_batch(app: &AppHandle, lang: &str, items: &[(String, String)], n: u
         let c = st.db.lock();
         let acct = crate::accounts::usable(&c).into_iter().next();
         let kind = acct.as_ref().map(|a| a.kind.clone()).unwrap_or_else(|| crate::providers::chosen(&c));
-        let model = crate::providers::tier_model(&c, &kind, 0);
+        let model = match acct.as_ref() {
+            Some(a) => crate::providers::tier_model_for(&c, a, 0),
+            None => crate::providers::tier_model(&c, &kind, 0),
+        };
         (kind, model, acct.as_ref().map(|a| crate::accounts::env_with_secret(a, &st.root)).unwrap_or_default())
     };
     let log = dir.join("logs").join(format!("batch-{n}.log"));

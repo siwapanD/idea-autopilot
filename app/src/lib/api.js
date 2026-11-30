@@ -140,6 +140,7 @@ export const api = {
   docsAddonStatus: () => invoke("docs_addon_status"),
   docsAddonSet: (on) => invoke("docs_addon_set", { on }),
   accountOmniDupOk: (id, ok) => invoke("account_omni_dup_ok", { id, ok }),
+  accountSetTiers: (id, t) => invoke("account_set_tiers", { id, fast: t.fast ?? "", standard: t.standard ?? "", strong: t.strong ?? "" }),
   accountUpdate: (id, patch) => invoke("account_update", { id, label: patch.label ?? null, enabled: patch.enabled ?? null, model: patch.model ?? null, effort: patch.effort ?? null }),
   accountRemove: (id) => invoke("account_remove", { id }),
   accountLogin: (id) => invoke("account_login", { id }),

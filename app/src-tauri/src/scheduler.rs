@@ -317,7 +317,9 @@ async fn tick(app: &AppHandle) -> anyhow::Result<()> {
 /// Does this account have a real, readable quota (a Claude login) rather than the app's own hours budget?
 fn account_real(a: &crate::accounts::Account) -> bool {
     match a.kind.as_str() {
-        "claude" => claude_login_dir(a).join(".credentials.json").is_file() && !budget_forced(),
+        // .credentials.json on Windows/Linux; macOS keeps the sign-in in the Keychain (it used to look for the file
+        // only, so every Claude account on a Mac showed the app's own hours meter instead of its real quota)
+        "claude" => usage::claude_signed_in(&claude_login_dir(a)) && !budget_forced(),
         // Codex writes its real limits into its session logs (usage.rs); until it has run once there is nothing to read
         "codex" => usage::codex_snapshot(&usage::codex_home(&a.home), db::now()).is_some(),
         // agy reports its plan quota itself (agy.rs)
@@ -733,7 +735,10 @@ fn launch(app: AppHandle, idea: Idea, stage: String, forced: bool, power: bool) 
         // a tier name goes through the agent's tier map; anything else is an exact model the user typed
         let m = match crate::router::tier_of(&choice.model) {
             // a model this account has proven cannot run is skipped: a catalog cache may list models the plan cannot access
-            Some(t) => crate::providers::tier_model_skipping(&c, &provider, t, &crate::accounts::bad_models(&c, account.as_ref().map(|a| a.id.as_str()).unwrap_or(""))),
+            Some(t) => match account.as_ref() {
+                Some(a) => crate::providers::tier_model_skipping_for(&c, a, t, &crate::accounts::bad_models(&c, &a.id)),
+                None => crate::providers::tier_model_skipping(&c, &provider, t, &[]),
+            },
             None => choice.model.clone(),
         };
         (m, db::get_setting(&c, "custom_cmd").unwrap_or_default())

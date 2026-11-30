@@ -232,6 +232,11 @@ fn tier_overrides(c: &Connection) -> Value {
 }
 
 pub fn tier_model(c: &Connection, provider: &str, tier: usize) -> String {
+    tier_model_in(c, provider, "", tier)
+}
+
+/// The model for a tier for the login in `home` (an account's own folder; "" = the machine's normal login).
+pub fn tier_model_in(c: &Connection, provider: &str, home: &str, tier: usize) -> String {
     let Some(d) = def(provider) else { return String::new() };
     let tier = tier.min(2);
     tier_overrides(c)
@@ -239,8 +244,16 @@ pub fn tier_model(c: &Connection, provider: &str, tier: usize) -> String {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| {
-            // Claude's family names already mean "newest"; other agents are asked what they offer
-            if provider == "claude" { d.tiers[tier].to_string() } else { discovered(provider)[tier].clone() }
+            // Claude's family names already mean "newest"; other agents are asked what they offer.
+            // Codex: each login has its own list (plans differ) — the machine login's list may name a model this
+            // account cannot run (model_not_found); no list yet → "" = Codex's own default for that login
+            if provider == "claude" {
+                d.tiers[tier].to_string()
+            } else if provider == "codex" {
+                classify(&codex_models_in(home))[tier].clone()
+            } else {
+                discovered(provider)[tier].clone()
+            }
         })
 }
 
@@ -248,18 +261,50 @@ pub fn tier_model(c: &Connection, provider: &str, tier: usize) -> String {
 /// may list models the plan cannot access). Falls through neighbouring tiers before giving up; when
 /// everything is crossed out, the original choice stays and the run reports it.
 pub fn tier_model_skipping(c: &Connection, provider: &str, tier: usize, bad: &[String]) -> String {
+    tier_model_skipping_in(c, provider, "", tier, bad)
+}
+
+/// [`tier_model_skipping`] for the login in `home` (an account's own folder).
+pub fn tier_model_skipping_in(c: &Connection, provider: &str, home: &str, tier: usize, bad: &[String]) -> String {
+    pick_skipping(tier, bad, |t| tier_model_in(c, provider, home, t))
+}
+
+/// The model for a tier on this account:
+/// 1. the owner's own model for that tier on this account (`account_tiers`: a gateway such as 9router offers many
+///    models, and auto mode picks among the three the owner chose);
+/// 2. a provider whose models are not the agent's own names (a gateway, DeepSeek, …) and has one model set: that
+///    model — Claude's "haiku"/"sonnet"/"opus" would mean nothing there;
+/// 3. the agent's own tier map for this login.
+pub fn tier_model_for(c: &Connection, a: &crate::accounts::Account, tier: usize) -> String {
+    if let Some(m) = crate::accounts::tier_of(c, &a.id, tier) {
+        return m;
+    }
+    let foreign = crate::catalog::vendor(&a.vendor_id()).is_some_and(crate::catalog::needs_model_name);
+    if foreign && !a.is_auto_model() {
+        return a.model.trim().to_string();
+    }
+    tier_model_in(c, &a.kind, &a.home, tier)
+}
+
+/// [`tier_model_for`], skipping models this account has proven cannot run.
+pub fn tier_model_skipping_for(c: &Connection, a: &crate::accounts::Account, tier: usize, bad: &[String]) -> String {
+    pick_skipping(tier, bad, |t| tier_model_for(c, a, t))
+}
+
+/// The model of tier `tier`, or of a neighbouring tier when that one is crossed out; the original when all are.
+fn pick_skipping(tier: usize, bad: &[String], model: impl Fn(usize) -> String) -> String {
     let t = tier.min(2);
     if bad.is_empty() {
-        return tier_model(c, provider, t);
+        return model(t);
     }
     let mut seen = std::collections::BTreeSet::new();
     for cand in [t, t.saturating_sub(1), (t + 1).min(2), 0, 1, 2] {
-        let m = tier_model(c, provider, cand);
+        let m = model(cand);
         if !m.is_empty() && seen.insert(m.clone()) && !bad.iter().any(|b| b == &m) {
             return m;
         }
     }
-    tier_model(c, provider, t)
+    model(t)
 }
 
 /// The agent that will do the work: the user's choice when it is usable, otherwise the first
@@ -774,5 +819,74 @@ mod tests {
         db::set_setting(&c, "tier_models", r#"{"gemini":{"standard":"my-model"}}"#).unwrap();
         assert_eq!(tier_model(&c, "gemini", 1), "my-model");
         assert_eq!(tier_model(&c, "gemini", 0), "");
+    }
+
+    #[test]
+    fn a_gateway_account_runs_the_owners_model_for_each_tier() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        let mut a = crate::accounts::Account {
+            id: "9router".into(), kind: "claude".into(), label: String::new(), enabled: true, home: String::new(),
+            model: "cx/gpt-6-luna".into(), effort: "auto".into(), vendor: "custom".into(), auth: "key".into(),
+            base_url: "https://gw.example/v1".into(),
+        };
+        // one manual model and no tiers: every tier is that model, never Claude's "haiku" (the gateway has no such name)
+        assert_eq!(tier_model_for(&c, &a, 0), "cx/gpt-6-luna");
+        assert_eq!(tier_model_for(&c, &a, 2), "cx/gpt-6-luna");
+        crate::accounts::set_tiers(&c, "9router", ["cx/gpt-6-luna".into(), "kr/claude-sonnet-4.5".into(), "cx/gpt-6.2-astra".into()]).unwrap();
+        assert!(crate::accounts::has_tiers(&c, "9router"));
+        a.model = "auto".into();
+        assert_eq!(tier_model_for(&c, &a, 0), "cx/gpt-6-luna");
+        assert_eq!(tier_model_for(&c, &a, 1), "kr/claude-sonnet-4.5");
+        assert_eq!(tier_model_for(&c, &a, 2), "cx/gpt-6.2-astra");
+        // a model the account proved it cannot run steps aside for a neighbouring tier
+        assert_eq!(tier_model_skipping_for(&c, &a, 2, &["cx/gpt-6.2-astra".into()]), "kr/claude-sonnet-4.5");
+        // Claude itself keeps its own tier map; other accounts' tiers are their own
+        let claude = crate::accounts::Account { id: "claude".into(), vendor: String::new(), auth: "login".into(), base_url: String::new(), model: "auto".into(), ..a.clone() };
+        assert_eq!(tier_model_for(&c, &claude, 2), "opus");
+        // clearing them all forgets them
+        crate::accounts::set_tiers(&c, "9router", Default::default()).unwrap();
+        assert!(!crate::accounts::has_tiers(&c, "9router"));
+    }
+
+    #[test]
+    fn a_codex_account_gets_a_model_from_its_own_login_list() {
+        // a second ChatGPT login (its own CODEX_HOME) whose plan lacks the machine login's newest model:
+        // the tier pick must come from that login's list, not ~/.codex (else Codex says model_not_found)
+        let home = std::env::temp_dir().join(format!("ia-codex-acct-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("models_cache.json"),
+            r#"{"models":[
+              {"slug":"gpt-6.1-sol","display_name":"GPT-6.1-Sol","description":"Previous generation model for coding and everyday work.","priority":1,"visibility":"list"},
+              {"slug":"gpt-6.1-terra","display_name":"GPT-6.1 Terra","description":"Efficient model that excels at visual understanding and computer use.","priority":2,"visibility":"list"},
+              {"slug":"gpt-6-luna","display_name":"GPT-6-Luna","description":"Fast and affordable model for easier tasks.","priority":6,"visibility":"list"}]}"#,
+        )
+        .unwrap();
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);").unwrap();
+        let h = home.to_string_lossy().to_string();
+        // the machine's normal login (CODEX_HOME) is on a plan that has a newer model the account above lacks
+        let machine = std::env::temp_dir().join(format!("ia-codex-machine-{}", std::process::id()));
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(
+            machine.join("models_cache.json"),
+            r#"{"models":[
+              {"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","description":"Fast, go-to model for coding and everyday work.","priority":1,"visibility":"list"},
+              {"slug":"gpt-6.2-astra","display_name":"GPT-6.2-Astra","description":"Our most capable model for complex coding and professional work.","priority":2,"visibility":"list"},
+              {"slug":"gpt-6.1-terra","display_name":"GPT-6.1 Terra","description":"Efficient model that excels at visual understanding and computer use.","priority":4,"visibility":"list"}]}"#,
+        )
+        .unwrap();
+        std::env::set_var("CODEX_HOME", &machine);
+        assert_eq!(tier_model(&c, "codex", 0), "gpt-6.2-sol", "fixture: the machine login does pick the newer model");
+        // exactly what this login's own list gives (the machine login's list would give its own newest, or nothing)
+        assert_eq!(tier_model_in(&c, "codex", &h, 0), "gpt-6.1-terra");
+        assert_eq!(tier_model_in(&c, "codex", &h, 1), "gpt-6.1-sol");
+        assert_eq!(tier_model_in(&c, "codex", &h, 2), "");
+        // the skip list works on the account's own list too
+        assert_eq!(tier_model_skipping_in(&c, "codex", &h, 0, &["gpt-6.1-terra".to_string()]), "gpt-6.1-sol");
+        std::env::remove_var("CODEX_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&machine);
     }
 }

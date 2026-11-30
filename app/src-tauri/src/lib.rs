@@ -592,6 +592,7 @@ pub fn run() {
             commands::accounts_list,
             commands::account_add,
             commands::account_update,
+            commands::account_set_tiers,
             commands::account_move,
             commands::account_omni_dup_ok,
             commands::account_remove,

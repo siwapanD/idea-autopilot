@@ -105,8 +105,8 @@ pub fn delegate(app: &tauri::AppHandle, a: &serde_json::Value) -> Result<serde_j
     let role_def = a["role"].as_str().and_then(|r| crate::roles::find(&st.root, r));
     let model = match &role_def {
         Some(r) if !r.model_override.is_empty() => r.model_override.clone(),
-        Some(r) if acct.is_auto_model() => crate::providers::tier_model(&st.db.lock(), &acct.kind, crate::roles::tier_index(&r.tier)),
-        _ if acct.is_auto_model() => crate::providers::tier_model(&st.db.lock(), &acct.kind, 1),
+        Some(r) if acct.is_auto_model() => crate::providers::tier_model_for(&st.db.lock(), &acct, crate::roles::tier_index(&r.tier)),
+        _ if acct.is_auto_model() => crate::providers::tier_model_for(&st.db.lock(), &acct, 1),
         _ => acct.model.clone(),
     };
     let checks = crate::model_check::all(&st.db.lock());

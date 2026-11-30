@@ -73,18 +73,46 @@ fn read_cache(dir: &std::path::Path) -> Result<Snapshot> {
     parse(&v, fetched, "cache")
 }
 
+/// The Keychain item macOS Claude Code keeps the sign-in of the login in `dir` under: the machine login
+/// (`~/.claude`) uses "Claude Code-credentials"; a login in its own `CLAUDE_CONFIG_DIR` gets its own item,
+/// suffixed with the first 8 hex digits of sha256 of that folder path — so an isolated home never reads the
+/// machine's sign-in, and the other way round.
+pub fn keychain_service(dir: &std::path::Path) -> String {
+    if dir == claude_dir() {
+        return "Claude Code-credentials".into();
+    }
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(dir.to_string_lossy().as_bytes());
+    let hex: String = h.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("Claude Code-credentials-{hex}")
+}
+
+/// Is there a Claude sign-in for the login in `dir`? (.credentials.json on Windows/Linux, the Keychain on macOS;
+/// the metadata lookup shows no prompt.)
+pub fn claude_signed_in(dir: &std::path::Path) -> bool {
+    dir.join(".credentials.json").is_file()
+        || (cfg!(target_os = "macos")
+            && std::process::Command::new("security")
+                .args(["find-generic-password", "-s", &keychain_service(dir)])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success()))
+}
+
 fn access_token(dir: &std::path::Path) -> Result<String> {
     let raw = match std::fs::read_to_string(dir.join(".credentials.json")) {
         Ok(raw) => raw,
         Err(e) => {
             // macOS keeps Claude Code's OAuth sign-in in the Keychain, not in .credentials.json; ask the
-            // OS for it (machine login only — an isolated home must not inherit it, and the very first
-            // read makes macOS show its one-time "allow access" dialog for this app)
-            if dir != &claude_dir() || !cfg!(target_os = "macos") {
+            // OS for this login's own item (the very first read makes macOS show its one-time "allow access"
+            // dialog for this app)
+            if !cfg!(target_os = "macos") {
                 return Err(e.into());
             }
             let out = std::process::Command::new("security")
-                .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+                .args(["find-generic-password", "-s", &keychain_service(dir), "-w"])
                 .stdin(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .output()
@@ -277,6 +305,13 @@ pub fn budget_snapshot(spans: &[(i64, Option<i64>)], now: chrono::DateTime<chron
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_claude_login_has_its_own_keychain_item() {
+        assert_eq!(keychain_service(&claude_dir()), "Claude Code-credentials");
+        // Claude Code's own naming for CLAUDE_CONFIG_DIR: sha256 of the folder path, first 8 hex digits
+        assert_eq!(keychain_service(std::path::Path::new("/tmp/acct")), "Claude Code-credentials-b84634c1");
+    }
 
     #[test]
     fn budget_counts_bot_hours_and_resets_weekly() {

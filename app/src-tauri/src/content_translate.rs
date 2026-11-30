@@ -130,7 +130,7 @@ pub async fn ct_translate(app: AppHandle, text: String) -> R<Value> {
         let _ = std::fs::remove_file(work.join("out.md"));
         let (model, env) = {
             let c = st.db.lock();
-            (crate::providers::tier_model(&c, &a.kind, 0), crate::accounts::env_with_secret(&a, &st.root))
+            (crate::providers::tier_model_for(&c, &a, 0), crate::accounts::env_with_secret(&a, &st.root))
         };
         let log = work.join("logs").join(format!("{}.log", a.id));
         let out = crate::runner::run(

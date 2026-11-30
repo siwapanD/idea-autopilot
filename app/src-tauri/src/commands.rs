@@ -1396,21 +1396,8 @@ fn login_state(a: &crate::accounts::Account) -> Option<bool> {
     let home = dirs::home_dir().unwrap_or_default();
     let dir = |own: &str, default: std::path::PathBuf| if a.home.is_empty() { default } else { std::path::Path::new(&a.home).join(own) };
     match a.kind.as_str() {
-        // macOS keeps Claude Code's sign-in in the Keychain, not in .credentials.json (which exists on Windows/Linux);
-        // only consult the machine keychain for a non-isolated account — an isolated home must not inherit this login
-        "claude" => {
-            let file_ok = if a.home.is_empty() { crate::usage::claude_dir() } else { std::path::PathBuf::from(&a.home) }.join(".credentials.json").is_file();
-            let keychain_ok = a.home.is_empty()
-                && cfg!(target_os = "macos")
-                && std::process::Command::new("security")
-                    .args(["find-generic-password", "-s", "Claude Code-credentials"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
-            Some(file_ok || keychain_ok)
-        }
+        // .credentials.json on Windows/Linux, the Keychain on macOS — each login (machine or isolated home) its own item
+        "claude" => Some(crate::usage::claude_signed_in(&if a.home.is_empty() { crate::usage::claude_dir() } else { std::path::PathBuf::from(&a.home) })),
         "codex" => Some(if a.home.is_empty() { home.join(".codex") } else { std::path::PathBuf::from(&a.home) }.join("auth.json").is_file()),
         "gemini" => Some(dir(".gemini", home.join(".gemini")).join("oauth_creds.json").is_file()),
         // OpenCode 2.x keeps sign-ins in opencode.db (1.x: auth.json)
@@ -1443,6 +1430,7 @@ pub fn accounts_list(st: State<AppState>) -> Value {
     // how far a "check now" of each account got (read before the runtime lock: it takes it too)
     let checks: std::collections::HashMap<String, Value> = list.iter().filter_map(|a| crate::model_check::progress_json(&st, &a.id).map(|v| (a.id.clone(), v))).collect();
     let problems: std::collections::HashMap<String, Value> = list.iter().filter_map(|a| crate::connect::parked(&st.db.lock(), &a.id, db::now()).map(|v| (a.id.clone(), v))).collect();
+    let tiers: std::collections::HashMap<String, [String; 3]> = { let c = st.db.lock(); list.iter().map(|a| (a.id.clone(), crate::accounts::tiers(&c, &a.id))).collect() };
     let rt = st.rt.lock();
     let active = rt.account.as_ref().map(|a| a.id.clone());
     let items: Vec<Value> = list
@@ -1457,6 +1445,7 @@ pub fn accounts_list(st: State<AppState>) -> Value {
                 "id": a.id, "kind": a.kind, "kind_label": crate::providers::label(&a.kind), "label": a.label, "enabled": a.enabled,
                 "vendor": a.vendor_id(), "vendor_label": vendor.map(|v| v.label).unwrap_or(""), "auth": a.auth, "key_set": key_set, "base_url": a.base_url,
                 "needs_model": vendor.is_some_and(crate::catalog::needs_model_name),
+                "tiers": tiers.get(&a.id).cloned().unwrap_or_default(),
                 "isolated": !a.home.is_empty(), "model": a.model, "effort": a.effort,
                 "installed": crate::providers::installed(&a.kind), "logged_in": signed_in,
                 "real_quota": snap.is_some_and(|s| s.source != "budget") && (a.kind == "claude" || a.kind == "codex"),
@@ -1587,6 +1576,12 @@ fn models_url(vendor: &str) -> Option<&'static str> {
     }
 }
 
+/// The OpenAI-style model list of an account on a custom Anthropic-style address (9router, LiteLLM, …): the address
+/// the owner gave, cut back to its base the way Claude Code gets it, + /v1/models. None = no address given.
+fn custom_models_url(a: &crate::accounts::Account) -> Option<String> {
+    (a.vendor_id() == "custom" && !a.base_url.trim().is_empty()).then(|| format!("{}/v1/models", crate::catalog::anthropic_base(&a.base_url)))
+}
+
 /// Does this account show Claude's own model list? Claude Code with Anthropic, not a key for another provider.
 fn anthropic_models(a: &crate::accounts::Account) -> bool {
     a.kind == "claude" && !crate::omniroute::is(a) && crate::catalog::vendor(&a.vendor_id()).is_none_or(|v| !crate::catalog::needs_model_name(v))
@@ -1681,8 +1676,9 @@ pub async fn account_models(app: AppHandle, id: String) -> R<Value> {
         }
         _ => {
             // providers with an OpenAI-style model list: ask the provider itself, with this account's key
-            let url = vendor.and_then(|v| models_url(v.id));
-            if let Some(url) = url {
+            // a custom Anthropic-style address (a gateway such as 9router) lists its models at <base>/v1/models
+            let url = vendor.and_then(|v| models_url(v.id)).map(String::from).or_else(|| custom_models_url(&a));
+            if let Some(url) = url.as_deref() {
                 let env = crate::accounts::env_with_secret(&a, &st.root);
                 let key = vendor.and_then(|v| v.key_env.iter().find_map(|k| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())));
                 if let Some(key) = key.filter(|k| !k.is_empty()) {
@@ -1784,7 +1780,7 @@ pub async fn account_test(app: AppHandle, id: String) -> R<Value> {
     let a = crate::accounts::find(&st.db.lock(), &id).ok_or("ไม่พบบัญชี")?;
     let model = if a.is_auto_model() {
         let bad = crate::accounts::bad_models(&st.db.lock(), &a.id);
-        crate::providers::tier_model_skipping(&st.db.lock(), &a.kind, 0, &bad)
+        crate::providers::tier_model_skipping_for(&st.db.lock(), &a, 0, &bad)
     } else {
         a.model.clone()
     };
@@ -1901,12 +1897,42 @@ pub fn account_update(st: State<AppState>, id: String, label: Option<String>, en
     }
     if let Some(v) = model {
         let v = v.trim();
-        a.model = if v.is_empty() { "auto".into() } else { v.chars().take(80).collect() };
+        let auto = v.is_empty() || v == "auto";
+        // a provider with its own model names (a gateway such as 9router, DeepSeek, …) has no tier map of its own:
+        // auto mode there needs the owner's three models first, or every run would ask for Claude's "haiku"
+        let foreign = crate::catalog::vendor(&a.vendor_id()).is_some_and(crate::catalog::needs_model_name);
+        if auto && foreign && !crate::accounts::has_tiers(&c, &a.id) {
+            return Err("ผู้ให้บริการนี้ใช้ auto ได้เมื่อเลือกโมเดลครบทั้ง 3 ระดับ (เร็ว / กลาง / แรง) ก่อน".into());
+        }
+        a.model = if auto { "auto".into() } else { v.chars().take(80).collect() };
     }
     if let Some(v) = effort {
         a.effort = if crate::accounts::EFFORTS.contains(&v.as_str()) { v } else { "auto".into() };
     }
     crate::accounts::save(&c, &list)?; // switching on/off moves it into the other group (on ones first)
+    drop(c);
+    st.wake.notify_one();
+    Ok(())
+}
+
+/// The account's own model for each tier (fast, standard, strong) — what auto mode runs on a gateway with many models.
+/// Clearing a tier while the account is on auto puts it back on its one manual model (the first tier left, if any).
+#[tauri::command]
+pub fn account_set_tiers(st: State<AppState>, id: String, fast: String, standard: String, strong: String) -> R<()> {
+    let c = st.db.lock();
+    let mut list = crate::accounts::list(&c);
+    let a = list.iter_mut().find(|a| a.id == id).ok_or("ไม่พบบัญชี")?;
+    let t = [fast, standard, strong];
+    crate::accounts::set_tiers(&c, &id, t.clone())?;
+    let foreign = crate::catalog::vendor(&a.vendor_id()).is_some_and(crate::catalog::needs_model_name);
+    if foreign && a.is_auto_model() && !crate::accounts::has_tiers(&c, &id) {
+        if let Some(m) = t.iter().map(|x| x.trim()).find(|x| !x.is_empty()) {
+            a.model = m.chars().take(80).collect();
+            crate::accounts::save(&c, &list)?;
+        } else {
+            return Err("ต้องมีโมเดลอย่างน้อย 1 ตัว — สลับเป็น manual แล้วเลือกโมเดลก่อน".into());
+        }
+    }
     drop(c);
     st.wake.notify_one();
     Ok(())
@@ -1987,6 +2013,23 @@ pub fn accounts_series(st: State<AppState>, days: i64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_gateway_lists_its_models_at_its_base() {
+        let mut a = crate::accounts::Account {
+            id: "g".into(), kind: "claude".into(), label: String::new(), enabled: true, home: String::new(), model: "x".into(),
+            effort: "auto".into(), vendor: "custom".into(), auth: "key".into(), base_url: "https://gw.example/v1".into(),
+        };
+        // 9router documents its address with /v1 — the list is still at <base>/v1/models, not /v1/v1/models
+        assert_eq!(custom_models_url(&a).as_deref(), Some("https://gw.example/v1/models"));
+        a.base_url = "http://localhost:20128/".into();
+        assert_eq!(custom_models_url(&a).as_deref(), Some("http://localhost:20128/v1/models"));
+        a.base_url = String::new();
+        assert!(custom_models_url(&a).is_none());
+        a.base_url = "https://gw.example".into();
+        a.vendor = "deepseek".into();
+        assert!(custom_models_url(&a).is_none());
+    }
 
     #[test]
     fn report_links_open_the_real_file() {
