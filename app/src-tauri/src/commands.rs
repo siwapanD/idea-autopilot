@@ -1576,10 +1576,13 @@ fn models_url(vendor: &str) -> Option<&'static str> {
     }
 }
 
-/// The OpenAI-style model list of an account on a custom Anthropic-style address (9router, LiteLLM, …): the address
-/// the owner gave, cut back to its base the way Claude Code gets it, + /v1/models. None = no address given.
+/// The OpenAI-style model list of an account on a gateway (9Router) or a custom Anthropic-style address (LiteLLM, …):
+/// the address the owner gave (else the vendor's own), cut back to its base the way Claude Code gets it, + /v1/models.
+/// None = no address known.
 fn custom_models_url(a: &crate::accounts::Account) -> Option<String> {
-    (a.vendor_id() == "custom" && !a.base_url.trim().is_empty()).then(|| format!("{}/v1/models", crate::catalog::anthropic_base(&a.base_url)))
+    let v = crate::catalog::vendor(&a.vendor_id()).filter(|v| matches!(v.id, "custom" | "9router"))?;
+    let base = if a.base_url.trim().is_empty() { v.base_url } else { a.base_url.trim() };
+    (!base.is_empty()).then(|| format!("{}/v1/models", crate::catalog::anthropic_base(base)))
 }
 
 /// Does this account show Claude's own model list? Claude Code with Anthropic, not a key for another provider.
@@ -2030,6 +2033,11 @@ mod tests {
         assert_eq!(custom_models_url(&a).as_deref(), Some("http://localhost:20128/v1/models"));
         a.base_url = String::new();
         assert!(custom_models_url(&a).is_none());
+        // 9Router: its own local address unless another one is given
+        a.vendor = "9router".into();
+        assert_eq!(custom_models_url(&a).as_deref(), Some("http://localhost:20128/v1/models"));
+        a.base_url = "https://ai.example/v1".into();
+        assert_eq!(custom_models_url(&a).as_deref(), Some("https://ai.example/v1/models"));
         a.base_url = "https://gw.example".into();
         a.vendor = "deepseek".into();
         assert!(custom_models_url(&a).is_none());

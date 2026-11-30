@@ -171,7 +171,7 @@
   }
   async function saveKey(a) {
     try {
-      await api.accountSetKey(a.id, keyEdit[a.id] ?? "", a.vendor === "custom" ? a.base_url : null);
+      await api.accountSetKey(a.id, keyEdit[a.id] ?? "", a.vendor === "custom" || a.vendor === "9router" ? a.base_url : null);
       keyEdit = { ...keyEdit, [a.id]: undefined };
       toast("บันทึก key แล้ว — กำลังทดสอบให้", "ok");
       await load();
@@ -516,7 +516,7 @@
           <input type="password" autocomplete="off" style="width:280px" placeholder={a.key_set ? "ใส่ key ใหม่เพื่อเปลี่ยน (key เดิมไม่แสดง)" : "วาง API key / token"} bind:value={keyEdit[a.id]} />
           <button class="small" disabled={!keyEdit[a.id]} onclick={() => saveKey(a)}>บันทึก key</button>
           {#if a.key_set}<button class="small danger" onclick={() => clearKey(a)}>ลบ key</button>{/if}
-          {#if a.vendor === "custom"}<span class="faint">API: {a.base_url || "—"}</span>{/if}
+          {#if a.vendor === "custom" || a.vendor === "9router"}<span class="faint">API: {a.base_url || (a.vendor === "9router" ? "http://localhost:20128" : "—")}</span>{/if}
           {#if a.vendor === "omniroute"}<span class="faint">{a.key_set ? "" : "ไม่มี key ก็ใช้ได้ (แอปอ่านรายชื่อโมเดลจาก OmniRoute ในเครื่องเอง) — ใส่ key เพื่อคัดโมเดลที่เรียกเครื่องมือไม่ได้ออกก่อน · "}</span><button class="small" onclick={() => omniDash(a)} title="สร้าง key ที่ API Manager · เชื่อมค่ายต่างๆ · ดูโควต้าฟรีที่เหลือ">เปิด dashboard ของ OmniRoute</button>{/if}
         </div>
       {/if}

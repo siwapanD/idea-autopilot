@@ -280,8 +280,9 @@ pub fn tier_model_for(c: &Connection, a: &crate::accounts::Account, tier: usize)
         return m;
     }
     let foreign = crate::catalog::vendor(&a.vendor_id()).is_some_and(crate::catalog::needs_model_name);
-    if foreign && !a.is_auto_model() {
-        return a.model.trim().to_string();
+    if foreign {
+        // no model of its own yet: "" = the agent's default, never a Claude alias the provider does not know
+        return if a.is_auto_model() { String::new() } else { a.model.trim().to_string() };
     }
     tier_model_in(c, &a.kind, &a.home, tier)
 }
